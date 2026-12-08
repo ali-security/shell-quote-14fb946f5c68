@@ -1,10 +1,20 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'test files to run (default: the full suite)'
+        required: false
+        default: ''
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -19,10 +29,14 @@ jobs:
   latest:
     needs: [matrix]
     name: 'latest majors'
+    timeout-minutes: 30
+    env:
+      # the time-machine registry's TLS is unreachable from the OpenSSL that node < 10 bundles (EPROTO)
+      NPM_CONFIG_REGISTRY: ${{ matrix.node-version < 10 && 'https://registry.npmjs.org/' || 'https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ${{ fromJson(needs.matrix.outputs.latest) }}
         exclude:
           - os: windows-latest
@@ -50,6 +64,14 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
+    # windows node < 8: setup-node ships 0.10/0.12/5 as a bare node.exe with no npm, and the npm 3
+    # bundled with 6/7 cannot self-upgrade on windows (ENOENT in .staging), so install the deps with
+    # the runner's preinstalled node first - what ljharb/actions/node/install falls back to on linux/mac
+    - run: npm install
+      env:
+        NPM_CONFIG_STRICT_SSL: false
+      if: matrix.os == 'windows-latest' && matrix.node-version < 8
+
     - name: Use Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@v3
       with:
@@ -60,21 +82,19 @@ jobs:
       run: npm install -g npm@6
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8 && matrix.node-version <= 9
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
+    timeout-minutes: 30
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -108,12 +128,97 @@ jobs:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+
+  node-0_4:
+    name: 'node 0.4 (compiled from source, centos 7)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23'
+
+    - run: npm install
+
+    # tape@2-5 rely on Stream#pipe returning its destination, which node 0.4's does not;
+    # tape@1.1.1 does not, and has every assertion the suite uses (same/deepEqual/equal/plan/fail).
+    # it is installed for the node 0.4 run only; package.json is untouched (--no-save)
+    - run: npm install tape@1.1.1 --no-save --ignore-scripts
+
+    - uses: actions/cache@v4
+      id: node04
+      with:
+        path: ~/node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    - name: compile node 0.4.12 from source (no prebuilt binary exists)
+      if: steps.node04.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p ~/node04
+        docker run --rm --platform linux/amd64 -v ~/node04:/out centos:7 bash -ec '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y -q gcc gcc-c++ make python2 openssl-devel
+          curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+          cd /tmp/node-v0.4.12
+          ./configure
+          make -j"$(nproc)"
+          cp build/default/node /out/node
+        '
+
+    # node 0.4 exports require('stream') as { Stream: Stream } (node >= 0.6 exports the constructor), and every
+    # tape release (and its `through` dep) does `new (require('stream'))()`; this loader aliases the module to
+    # the constructor, then requires each test file exactly as tape@1.1.1's bin does
+    - name: 'tape on node 0.4'
+      run: |
+        mkdir -p "$RUNNER_TEMP/node04-shim"
+        cat > "$RUNNER_TEMP/node04-shim/stream-compat.js" <<'EOF'
+        var Module = require('module');
+        var path = require('path');
+        var Stream = require('stream').Stream;
+        Stream.Stream = Stream;
+        var load = Module._load;
+        Module._load = function (request) {
+          if (request === 'stream') { return Stream; }
+          return load.apply(this, arguments);
+        };
+        process.argv.slice(2).forEach(function (file) {
+          require(path.resolve(process.cwd(), file));
+        });
+        EOF
+        docker run --rm --platform linux/amd64 -v ~/node04:/opt/node04 centos:7 /opt/node04/node -v
+        docker run --rm --platform linux/amd64 -v ~/node04:/opt/node04 -v "$RUNNER_TEMP/node04-shim":/shim -v "$PWD":/src -w /src centos:7 \
+          /opt/node04/node /shim/stream-compat.js ${{ inputs.test-filter || 'test/*.js' }}
+
+  pack:
+    name: 'npm pack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    # node 23.3.0 bundles npm 10.9.0, the npm that packed the published tarball
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    - run: npm install
+
+    - run: npm pack
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: shell-quote-tgz
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
